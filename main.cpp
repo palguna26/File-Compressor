@@ -14,58 +14,50 @@ namespace fs = std::filesystem;
 
 // --------------------- PATH HANDLING ---------------------
 string normalizePath(string path) {
-    // Trim surrounding quotes (handles both single and double)
-    if (!path.empty() && 
-        ((path.front() == '"' && path.back() == '"') || 
+    if (!path.empty() &&
+        ((path.front() == '"' && path.back() == '"') ||
          (path.front() == '\'' && path.back() == '\''))) {
         path = path.substr(1, path.size() - 2);
     }
 
-    // Replace backslashes with forward slashes for consistency
-    std::replace(path.begin(), path.end(), '\\', '/');
+    replace(path.begin(), path.end(), '\\', '/');
 
-    // Remove trailing slashes (except if root)
-    while (path.size() > 1 && (path.back() == '/' || path.back() == '\\')) {
+    while (path.size() > 1 && path.back() == '/')
         path.pop_back();
-    }
 
-    // Convert to absolute and canonical form
     try {
         fs::path p = fs::absolute(path);
-        p = fs::weakly_canonical(p); // safer than canonical, tolerates missing dirs
-        path = p.generic_string();   // uses forward slashes consistently
-    } catch (const fs::filesystem_error&) {
-        // In case path doesn’t exist or something goes wrong, keep fallback
+        p = fs::weakly_canonical(p);
+        path = p.generic_string();
+    } catch (...) {
         path = fs::absolute(fs::path(path)).generic_string();
     }
-
     return path;
 }
 
 // --------------------- THREAD-SAFE QUEUE ---------------------
 template<typename T>
 class SafeQueue {
-private:
     queue<T> q;
-    mutex mtx;
+    mutex m;
     condition_variable cv;
 public:
-    void push(T item) {
-        unique_lock<mutex> lock(mtx);
-        q.push(item);
+    void push(T v) {
+        unique_lock<mutex> lock(m);
+        q.push(v);
         cv.notify_one();
     }
 
     T pop() {
-        unique_lock<mutex> lock(mtx);
-        cv.wait(lock, [this]{ return !q.empty(); });
-        T item = q.front();
+        unique_lock<mutex> lock(m);
+        cv.wait(lock, [&]{ return !q.empty(); });
+        T v = q.front();
         q.pop();
-        return item;
+        return v;
     }
 
     bool empty() {
-        unique_lock<mutex> lock(mtx);
+        unique_lock<mutex> lock(m);
         return q.empty();
     }
 };
@@ -84,312 +76,204 @@ struct Compare {
     }
 };
 
-// Build Huffman Tree
-HuffmanNode* buildHuffmanTree(const unordered_map<char,int> &freqMap) {
+HuffmanNode* buildHuffmanTree(const unordered_map<char,int>& freq) {
     priority_queue<HuffmanNode*, vector<HuffmanNode*>, Compare> pq;
-    for (auto &[c,f] : freqMap) pq.push(new HuffmanNode(c,f));
-    
+    for (auto& [c,f] : freq)
+        pq.push(new HuffmanNode(c,f));
+
     while (pq.size() > 1) {
-        HuffmanNode* left = pq.top(); pq.pop();
-        HuffmanNode* right = pq.top(); pq.pop();
-        HuffmanNode* parent = new HuffmanNode('\0', left->freq + right->freq);
-        parent->left = left;
-        parent->right = right;
-        pq.push(parent);
+        auto l = pq.top(); pq.pop();
+        auto r = pq.top(); pq.pop();
+        auto p = new HuffmanNode('\0', l->freq + r->freq);
+        p->left = l;
+        p->right = r;
+        pq.push(p);
     }
     return pq.top();
 }
 
-// Generate Huffman Codes
-void generateCodes(HuffmanNode* root, string code, unordered_map<char,string> &codes) {
+void generateCodes(HuffmanNode* root, string code, unordered_map<char,string>& codes) {
     if (!root) return;
-    if (!root->left && !root->right) {
+    if (!root->left && !root->right)
         codes[root->ch] = code;
-    }
-    generateCodes(root->left, code+"0", codes);
-    generateCodes(root->right, code+"1", codes);
+    generateCodes(root->left, code + "0", codes);
+    generateCodes(root->right, code + "1", codes);
 }
 
-// Compress a chunk
-vector<char> compressChunk(const vector<char> &chunk, unordered_map<char,string> &outCodes) {
-    unordered_map<char,int> freqMap;
-    for (char c : chunk) freqMap[c]++;
-    
-    HuffmanNode* root = buildHuffmanTree(freqMap);
+// --------------------- COMPRESSION ---------------------
+vector<char> compressChunk(
+    const vector<char>& chunk,
+    unordered_map<char,string>& outCodes,
+    uint32_t& validBits
+) {
+    unordered_map<char,int> freq;
+    for (char c : chunk) freq[c]++;
+
+    auto* root = buildHuffmanTree(freq);
     unordered_map<char,string> codes;
     generateCodes(root, "", codes);
     outCodes = codes;
 
-    string bitString = "";
-    for (char c : chunk) bitString += codes[c];
+    string bits;
+    for (char c : chunk) bits += codes[c];
 
-    // Convert bit string to bytes
+    validBits = bits.size();  // ✅ FIX
+
     vector<char> compressed;
-    for (size_t i=0; i<bitString.size(); i+=8) {
-        string byteStr = bitString.substr(i, min((size_t)8, bitString.size()-i));
-        while (byteStr.size() < 8) byteStr += '0';
-        compressed.push_back(stoi(byteStr, nullptr, 2));
+    for (size_t i = 0; i < bits.size(); i += 8) {
+        string byte = bits.substr(i, 8);
+        while (byte.size() < 8) byte += '0';
+        compressed.push_back(static_cast<char>(stoi(byte, nullptr, 2)));
     }
     return compressed;
 }
 
 // --------------------- WORKER THREAD ---------------------
-void worker(SafeQueue<pair<int, vector<char>>> &inputQueue,
-            SafeQueue<pair<int, pair<vector<char>, unordered_map<char,string>>>> &outputQueue) {
+void worker(
+    SafeQueue<pair<int, vector<char>>>& inQ,
+    SafeQueue<pair<int, tuple<vector<char>, unordered_map<char,string>, uint32_t>>>& outQ
+) {
     while (true) {
-        auto chunkPair = inputQueue.pop();
-        if (chunkPair.second.empty()) break; // termination signal
+        auto [id, chunk] = inQ.pop();
+        if (chunk.empty()) break;
+
         unordered_map<char,string> codes;
-        auto compressed = compressChunk(chunkPair.second, codes);
-        outputQueue.push({chunkPair.first, {compressed, codes}});
+        uint32_t validBits;
+        auto compressed = compressChunk(chunk, codes, validBits);
+        outQ.push({id, {compressed, codes, validBits}});
     }
 }
 
 // --------------------- FILE IO ---------------------
-vector<char> readFileChunk(ifstream &file, size_t chunkSize) {
-    vector<char> buffer(chunkSize);
-    file.read(buffer.data(), chunkSize);
-    buffer.resize(file.gcount());
-    return buffer;
+vector<char> readChunk(ifstream& f, size_t size) {
+    vector<char> buf(size);
+    f.read(buf.data(), size);
+    buf.resize(f.gcount());
+    return buf;
 }
 
-// Write Huffman metadata to file
-void writeMetadata(ofstream &outFile, unordered_map<char,string> &codes) {
-    uint32_t mapSize = codes.size();
-    outFile.write(reinterpret_cast<char*>(&mapSize), sizeof(mapSize));
-    for (auto &[c, code] : codes) {
-        outFile.write(&c, 1);
-        uint32_t codeLen = code.size();
-        outFile.write(reinterpret_cast<char*>(&codeLen), sizeof(codeLen));
-        outFile.write(code.c_str(), codeLen);
+void writeMetadata(ofstream& out, unordered_map<char,string>& codes) {
+    uint32_t sz = codes.size();
+    out.write((char*)&sz, sizeof(sz));
+    for (auto& [c, code] : codes) {
+        out.write(&c, 1);
+        uint32_t len = code.size();
+        out.write((char*)&len, sizeof(len));
+        out.write(code.data(), len);
     }
 }
 
-// --------------------- DECOMPRESSION ---------------------
-// Read Huffman metadata from file
-unordered_map<string,char> readMetadata(ifstream &inFile) {
+unordered_map<string,char> readMetadata(ifstream& in) {
     unordered_map<string,char> codes;
-    uint32_t mapSize;
-    inFile.read(reinterpret_cast<char*>(&mapSize), sizeof(mapSize));
-    
-    for (uint32_t i = 0; i < mapSize; i++) {
+    uint32_t sz;
+    in.read((char*)&sz, sizeof(sz));
+    for (uint32_t i = 0; i < sz; i++) {
         char c;
-        uint32_t codeLen;
-        inFile.read(&c, 1);
-        inFile.read(reinterpret_cast<char*>(&codeLen), sizeof(codeLen));
-        string code(codeLen, '\0');
-        inFile.read(&code[0], codeLen);
+        uint32_t len;
+        in.read(&c, 1);
+        in.read((char*)&len, sizeof(len));
+        string code(len, '\0');
+        in.read(&code[0], len);
         codes[code] = c;
     }
     return codes;
 }
 
-// Convert bytes to bit string
-string bytesToBitString(const vector<char>& bytes) {
+// --------------------- DECOMPRESSION ---------------------
+string bytesToBits(const vector<char>& bytes) {
     string bits;
-    for (unsigned char byte : bytes) {
-        for (int i = 7; i >= 0; i--) {
-            bits += ((byte >> i) & 1) ? '1' : '0';
-        }
-    }
+    for (unsigned char b : bytes)
+        for (int i = 7; i >= 0; i--)
+            bits += ((b >> i) & 1) ? '1' : '0';
     return bits;
 }
 
-// Decompress a chunk
-vector<char> decompressChunk(const vector<char>& compressedChunk, const unordered_map<string,char>& codes) {
-    string bitString = bytesToBitString(compressedChunk);
-    vector<char> decompressed;
-    string currentCode;
-    
-    for (char bit : bitString) {
-        currentCode += bit;
-        if (codes.count(currentCode)) {
-            decompressed.push_back(codes.at(currentCode));
-            currentCode.clear();
+vector<char> decompressChunk(
+    const vector<char>& data,
+    const unordered_map<string,char>& codes,
+    uint32_t validBits
+) {
+    string bits = bytesToBits(data);
+    bits.resize(validBits);  // ✅ FIX
+
+    vector<char> out;
+    string cur;
+    for (char b : bits) {
+        cur += b;
+        if (codes.count(cur)) {
+            out.push_back(codes.at(cur));
+            cur.clear();
         }
     }
-    return decompressed;
-}
-
-// Worker thread for decompression
-void decompressWorker(SafeQueue<pair<int, pair<vector<char>, unordered_map<string,char>>>>& inputQueue,
-                     SafeQueue<pair<int, vector<char>>>& outputQueue) {
-    while (true) {
-        auto chunk = inputQueue.pop();
-        if (chunk.second.first.empty()) break; // termination signal
-        auto decompressed = decompressChunk(chunk.second.first, chunk.second.second);
-        outputQueue.push({chunk.first, decompressed});
-    }
+    return out;
 }
 
 // --------------------- MAIN ---------------------
 int main() {
-    string inputFile, outputFile;
-    string mode;
-    int NUM_THREADS = 4;
-    size_t CHUNK_SIZE = 1024 * 1024; // 1 MB default
+    string inPath, outPath, mode;
+    int THREADS = 4;
+    size_t CHUNK = 1024 * 1024;
 
-    // ------------------ TERMINAL INPUT ------------------
-    cout << "Enter mode (c for compress, d for decompress): ";
-    getline(cin, mode);
-    if (mode != "c" && mode != "d") {
-        cerr << "Invalid mode. Use 'c' for compress or 'd' for decompress.\n";
-        return 1;
-    }
+    cout << "Mode (c/d): "; getline(cin, mode);
+    cout << "Input file: "; getline(cin, inPath);
+    cout << "Output file: "; getline(cin, outPath);
 
-    cout << "Enter input file path: ";
-    getline(cin, inputFile);
-    inputFile = normalizePath(inputFile);
+    inPath = normalizePath(inPath);
+    outPath = normalizePath(outPath);
 
-    cout << "Enter output file path: ";
-    getline(cin, outputFile);
-    outputFile = normalizePath(outputFile);
+    ifstream in(inPath, ios::binary);
+    ofstream out(outPath, ios::binary);
 
-    // Validate input file exists
-    if (!fs::exists(inputFile)) {
-        cerr << "Input file does not exist.\n";
-        return 1;
-    }
-
-    // Check if input is a directory
-    if (fs::is_directory(inputFile)) {
-        cerr << "Input path is a directory. Please provide a file path.\n";
-        return 1;
-    }
-
-    cout << "Enter number of threads (default 4): ";
-    string threadsInput;
-    getline(cin, threadsInput);
-    if (!threadsInput.empty()) NUM_THREADS = stoi(threadsInput);
-
-    cout << "Enter chunk size in MB (default 1): ";
-    string chunkInput;
-    getline(cin, chunkInput);
-    if (!chunkInput.empty()) CHUNK_SIZE = stoi(chunkInput) * 1024 * 1024;
-
-    // Get input file size for statistics
-    uintmax_t inputFileSize = fs::file_size(inputFile);
-
-    // ------------------ VALIDATE FILES ------------------
-    ifstream inFile(inputFile, ios::binary);
-    if (!inFile.is_open()) { cerr << "Cannot open input file\n"; return 1; }
-    ofstream outFile(outputFile, ios::binary);
-    if (!outFile.is_open()) { cerr << "Cannot open output file\n"; return 1; }
-
-    // Start timing
-    auto startTime = high_resolution_clock::now();
+    auto start = high_resolution_clock::now();
 
     if (mode == "c") {
-        cout << "\nStarting compression with " << NUM_THREADS 
-             << " threads and chunk size " << CHUNK_SIZE/(1024*1024) << " MB...\n";
+        SafeQueue<pair<int, vector<char>>> inQ;
+        SafeQueue<pair<int, tuple<vector<char>, unordered_map<char,string>, uint32_t>>> outQ;
 
-        SafeQueue<pair<int, vector<char>>> inputQueue;
-        SafeQueue<pair<int, pair<vector<char>, unordered_map<char,string>>>> outputQueue;
+        vector<thread> ts;
+        for (int i = 0; i < THREADS; i++)
+            ts.emplace_back(worker, ref(inQ), ref(outQ));
 
-        // ------------------ START WORKER THREADS ------------------
-        vector<thread> threads;
-        for (int i=0; i<NUM_THREADS; i++)
-            threads.emplace_back(worker, ref(inputQueue), ref(outputQueue));
-
-        // ------------------ READ FILE AND PUSH CHUNKS ------------------
-        int chunkId = 0;
-        while (!inFile.eof()) {
-            vector<char> chunk = readFileChunk(inFile, CHUNK_SIZE);
-            if (!chunk.empty()) {
-                inputQueue.push({chunkId, chunk});
-                cout << "Processing chunk " << chunkId << " (" 
-                     << (float)inFile.tellg() / inputFileSize * 100 << "% complete)\n";
-                chunkId++;
-            }
+        int id = 0;
+        while (!in.eof()) {
+            auto chunk = readChunk(in, CHUNK);
+            if (!chunk.empty())
+                inQ.push({id++, chunk});
         }
 
-        // ------------------ TERMINATE THREADS ------------------
-        for (int i=0; i<NUM_THREADS; i++) inputQueue.push({-1, {}});
+        for (int i = 0; i < THREADS; i++)
+            inQ.push({-1, {}});
 
-        // ------------------ JOIN THREADS ------------------
-        for (auto &t : threads) t.join();
+        for (auto& t : ts) t.join();
 
-        // ------------------ WRITE COMPRESSED FILE ------------------
-        vector<pair<vector<char>, unordered_map<char,string>>> compressedChunks(chunkId);
-        while (!outputQueue.empty()) {
-            auto [id, data] = outputQueue.pop();
-            compressedChunks[id] = data;
+        vector<tuple<vector<char>, unordered_map<char,string>, uint32_t>> all(id);
+        while (!outQ.empty()) {
+            auto [i, data] = outQ.pop();
+            all[i] = data;
         }
 
-        for (auto &[chunk, codes] : compressedChunks) {
-            writeMetadata(outFile, codes);
-            uint32_t size = chunk.size();
-            outFile.write(reinterpret_cast<char*>(&size), sizeof(size));
-            outFile.write(chunk.data(), chunk.size());
+        for (auto& [data, codes, bits] : all) {
+            writeMetadata(out, codes);
+            out.write((char*)&bits, sizeof(bits));
+            uint32_t sz = data.size();
+            out.write((char*)&sz, sizeof(sz));
+            out.write(data.data(), sz);
         }
-    } else { // Decompression mode
-        cout << "\nStarting decompression with " << NUM_THREADS << " threads...\n";
-
-        SafeQueue<pair<int, pair<vector<char>, unordered_map<string,char>>>> inputQueue;
-        SafeQueue<pair<int, vector<char>>> outputQueue;
-
-        // Start decompression threads
-        vector<thread> threads;
-        for (int i=0; i<NUM_THREADS; i++)
-            threads.emplace_back(decompressWorker, ref(inputQueue), ref(outputQueue));
-
-        // Read and process chunks
-        int chunkId = 0;
-        while (inFile.peek() != EOF) {
-            // Read metadata for this chunk
-            auto codes = readMetadata(inFile);
-            
-            // Read compressed chunk
-            uint32_t chunkSize;
-            inFile.read(reinterpret_cast<char*>(&chunkSize), sizeof(chunkSize));
-            vector<char> compressedChunk(chunkSize);
-            inFile.read(compressedChunk.data(), chunkSize);
-
-            cout << "Decompressing chunk " << chunkId << " (" 
-                 << (float)inFile.tellg() / inputFileSize * 100 << "% complete)\n";
-
-            inputQueue.push({chunkId++, {compressedChunk, codes}});
-        }
-
-        // Signal threads to terminate
-        for (int i=0; i<NUM_THREADS; i++)
-            inputQueue.push({-1, {{}, {}}});
-
-        // Wait for threads to finish
-        for (auto &t : threads) t.join();
-
-        // Write decompressed chunks in order
-        vector<vector<char>> decompressedChunks(chunkId);
-        while (!outputQueue.empty()) {
-            auto [id, chunk] = outputQueue.pop();
-            decompressedChunks[id] = chunk;
-        }
-
-        for (const auto &chunk : decompressedChunks) {
-            outFile.write(chunk.data(), chunk.size());
+    } else {
+        while (in.peek() != EOF) {
+            auto codes = readMetadata(in);
+            uint32_t validBits, sz;
+            in.read((char*)&validBits, sizeof(validBits));
+            in.read((char*)&sz, sizeof(sz));
+            vector<char> buf(sz);
+            in.read(buf.data(), sz);
+            auto dec = decompressChunk(buf, codes, validBits);
+            out.write(dec.data(), dec.size());
         }
     }
 
-    // Calculate and display statistics
-    auto endTime = high_resolution_clock::now();
-    auto duration = duration_cast<milliseconds>(endTime - startTime);
-    uintmax_t outputFileSize = fs::file_size(outputFile);
-    
-    cout << "\n-------- Operation Statistics --------\n";
-    cout << "Operation: " << (mode == "c" ? "Compression" : "Decompression") << "\n";
-    cout << "Input file size: " << inputFileSize << " bytes\n";
-    cout << "Output file size: " << outputFileSize << " bytes\n";
-    
-    if (mode == "c") {
-        double ratio = (1.0 - static_cast<double>(outputFileSize) / inputFileSize) * 100;
-        cout << "Compression ratio: " << fixed << setprecision(2) << ratio << "%\n";
-    }
-    
-    cout << "Processing time: " << duration.count() / 1000.0 << " seconds\n";
-    cout << "Threads used: " << NUM_THREADS << "\n";
-    cout << "Chunk size: " << CHUNK_SIZE / (1024 * 1024) << " MB\n";
-    cout << "----------------------------------\n\n";
-    
-    cout << "Operation completed successfully! Output file: " << outputFile << endl;
-    return 0;
+    auto end = high_resolution_clock::now();
+    cout << "Done in "
+         << duration_cast<milliseconds>(end - start).count()/1000.0
+         << " seconds\n";
 }
